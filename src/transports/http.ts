@@ -17,6 +17,11 @@ function isInitializeRequest(body: any): boolean {
 /**
  * HTTP Transport Provider implementation
  * Handles HTTP and SSE communication protocols
+ *
+ * Each MCP session gets its own dedicated Server/Protocol instance, so
+ * multiple clients can hold concurrent sessions against one process.
+ * (Previously a single Server instance was reused and the MCP SDK rejected
+ * the second `server.connect()` with "Already connected to a transport".)
  */
 export class HttpTransportProvider implements TransportProvider {
   private app: express.Application;
@@ -25,6 +30,7 @@ export class HttpTransportProvider implements TransportProvider {
     streamable: Record<string, StreamableHTTPServerTransport>;
     sse: Record<string, SSEServerTransport>;
   };
+  private createServerFn: (() => Server) | null = null;
 
   /**
    * Create HTTP Transport Provider
@@ -42,16 +48,18 @@ export class HttpTransportProvider implements TransportProvider {
   }
 
   /**
-   * Connect server to HTTP transport
-   * @param server MCP server instance
+   * Connect HTTP transport to MCP servers
+   * @param createServer Factory creating a fresh MCP server instance
    */
-  async connect(server: Server): Promise<void> {
+  async connect(createServer: () => Server): Promise<void> {
+    this.createServerFn = createServer;
+
     logger.info(
       `[Transport] Connecting server using HTTP transport, listening on ${this.host}:${this.port}`
     );
 
     // Initialize Express routes
-    this.setupRoutes(server);
+    this.setupRoutes();
 
     // Start HTTP server
     return new Promise((resolve) => {
@@ -107,12 +115,11 @@ export class HttpTransportProvider implements TransportProvider {
 
   /**
    * Set up Express routes
-   * @param mcpServer MCP server instance
    */
-  private setupRoutes(mcpServer: Server): void {
+  private setupRoutes(): void {
     // Streamable HTTP endpoint (modern MCP clients)
     this.app.post("/mcp", async (req: Request, res: Response) => {
-      await this.handleStreamableHttpRequest(mcpServer, req, res);
+      await this.handleStreamableHttpRequest(req, res);
     });
 
     // Handle GET requests (server-to-client notifications)
@@ -127,7 +134,7 @@ export class HttpTransportProvider implements TransportProvider {
 
     // SSE endpoint (legacy MCP clients)
     this.app.get("/sse", async (req: Request, res: Response) => {
-      await this.handleSseRequest(mcpServer, req, res);
+      await this.handleSseRequest(req, res);
     });
 
     // SSE message endpoint (legacy MCP clients)
@@ -163,13 +170,13 @@ export class HttpTransportProvider implements TransportProvider {
    * Handle Streamable HTTP requests
    */
   private async handleStreamableHttpRequest(
-    server: Server,
     req: Request,
     res: Response
   ): Promise<void> {
     // Check for existing session ID
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     let transport: StreamableHTTPServerTransport;
+    let server: Server;
 
     try {
       if (sessionId && this.transports.streamable[sessionId]) {
@@ -177,30 +184,40 @@ export class HttpTransportProvider implements TransportProvider {
         logger.debug(`[Transport] Reusing existing session ID: ${sessionId}`);
         transport = this.transports.streamable[sessionId];
       } else if (!sessionId && isInitializeRequest(req.body)) {
-        // Initialize new transport
+        // Initialize new transport with its own dedicated Server instance so
+        // multiple sessions can be connected concurrently
         logger.debug("[Transport] Initializing new StreamableHTTP transport");
-        transport = new StreamableHTTPServerTransport({
+        const newServer = this.createServerFn!();
+        const newTransport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sessionId: string) => {
             logger.debug(
               `[Transport] StreamableHTTP session initialized: ${sessionId}`
             );
-            this.transports.streamable[sessionId] = transport;
+            this.transports.streamable[sessionId] = newTransport;
           },
         });
 
         // Clean up transport
-        transport.onclose = () => {
-          if (transport.sessionId) {
+        newTransport.onclose = () => {
+          if (newTransport.sessionId) {
             logger.debug(
-              `[Transport] Closing StreamableHTTP session: ${transport.sessionId}`
+              `[Transport] Closing StreamableHTTP session: ${newTransport.sessionId}`
             );
-            delete this.transports.streamable[transport.sessionId];
+            delete this.transports.streamable[newTransport.sessionId];
           }
+          newServer
+            .close()
+            .catch((err) =>
+              logger.error(`[Transport] Failed to close MCP server: ${err}`)
+            );
         };
 
+        server = newServer;
+        transport = newTransport;
+
         // Connect to MCP server
-        await server.connect(transport);
+        await newServer.connect(newTransport);
       } else {
         // Invalid request
         logger.error(
@@ -267,7 +284,6 @@ export class HttpTransportProvider implements TransportProvider {
    * Handle SSE requests (legacy clients)
    */
   private async handleSseRequest(
-    server: Server,
     req: Request,
     res: Response
   ): Promise<void> {
@@ -281,9 +297,12 @@ export class HttpTransportProvider implements TransportProvider {
         delete this.transports.sse[transport.sessionId];
       });
 
+      const server = this.createServerFn!();
       await server.connect(transport);
     } catch (error: any) {
-      logger.error(`[Transport] Error handling SSE request: ${error.message}`);
+      logger.error(
+        `[Transport] Error handling SSE request: ${error.message}`
+      );
       if (!res.headersSent) {
         res.status(500).send(`Internal server error: ${error.message}`);
       }

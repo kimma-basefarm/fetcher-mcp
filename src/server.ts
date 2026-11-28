@@ -11,7 +11,7 @@ import { logger } from "./utils/logger.js";
  * Create MCP server instance
  * @returns MCP server instance
  */
-function createServer() {
+export function createServer(): Server {
   const server = new Server(
     {
       name: "browser-mcp",
@@ -84,16 +84,20 @@ function setupProcessHandlers(transportProvider: TransportProvider): void {
 /**
  * Start MCP server using the specified transport provider
  * @param transportProvider Transport provider
+ * @param createServerFn Factory creating MCP server instances (one per
+ *   session/request for HTTP, one for stdio). Defaults to createServer().
  */
 export async function startServer(
-  transportProvider: TransportProvider
+  transportProvider: TransportProvider,
+  createServerFn: () => Server = createServer
 ): Promise<void> {
   try {
-    const server = createServer();
     logger.info("[Server] Starting MCP server...");
 
-    // Connect to transport
-    await transportProvider.connect(server);
+    // Connect to transport. The transport provider calls the factory once
+    // per session (HTTP) or once (stdio), so every session gets its own
+    // Server/Protocol instance.
+    await transportProvider.connect(createServerFn);
 
     logger.info("[Server] MCP server started");
 

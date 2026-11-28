@@ -16,10 +16,11 @@ export interface TransportConfig {
  */
 export interface TransportProvider {
   /**
-   * Connect server to transport layer
-   * @param server MCP server instance
+   * Connect transport layer to MCP servers
+   * @param createServer Factory that creates a fresh MCP server instance.
+   *   Called once for stdio, and once per session/request for HTTP.
    */
-  connect(server: Server): Promise<void>;
+  connect(createServer: () => Server): Promise<void>;
 
   /**
    * Close transport connection
