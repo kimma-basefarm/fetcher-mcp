@@ -19,6 +19,13 @@ export function parseTransportConfig(): TransportConfig {
     }
   }
 
+  // Stateless HTTP mode: --stateless flag or MCP_STATELESS=true env var
+  const stateless =
+    args.includes("--stateless") || process.env.MCP_STATELESS === "true";
+  if (stateless) {
+    config.stateless = true;
+  }
+
   // If HTTP transport, parse port and host
   if (config.type === "http") {
     // Parse port

@@ -16,7 +16,8 @@ export function createTransportProvider(
   if (config.type === "http") {
     return new HttpTransportProvider(
       config.host || "localhost",
-      config.port || 3000
+      config.port || 3000,
+      config.stateless || false
     );
   }
 

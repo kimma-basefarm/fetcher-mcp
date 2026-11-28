@@ -66,6 +66,22 @@ Clients can choose which method to connect based on their needs. Stdio mode does
 
 > **No authentication.** `/openapi.json` and `POST /tools/{name}` do not authenticate callers. That includes `browser_install`, which installs a browser on the host. Use these endpoints only on localhost or a trusted internal network. Do not expose them on an untrusted network (for example by binding `--host=0.0.0.0` where the port is reachable from outside that network).
 
+### Stateless HTTP Mode
+
+Use the `--stateless` parameter (or set `MCP_STATELESS=true`) to run the Streamable HTTP endpoint without sessions:
+
+```bash
+npx -y fetcher-mcp --log --transport=http --host=0.0.0.0 --port=3000 --stateless
+```
+
+In stateless mode every request is handled by a fresh Server + transport pair that is discarded when the response completes:
+
+- No `Mcp-Session-Id` is issued; any stale `Mcp-Session-Id` header sent by the client is ignored, so clients configured for session mode keep working.
+- `GET /mcp` and `DELETE /mcp` return `405` (there are no sessions to stream notifications for or terminate).
+- The legacy `/sse` and `/messages` endpoints return `404`.
+
+This makes horizontal scaling trivial: any replica can serve any request, and pod/container restarts are invisible to clients. Use stateless mode unless you specifically need server-initiated notifications or resumability.
+
 ### Debug Mode
 
 Run with the `--debug` option to show the browser window for debugging:

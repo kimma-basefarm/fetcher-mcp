@@ -8,6 +8,11 @@ export interface TransportConfig {
   type: "stdio" | "http";
   port?: number;
   host?: string;
+  /**
+   * Stateless HTTP mode: handle each request with a fresh Server +
+   * transport pair and never issue session IDs (Streamable HTTP).
+   */
+  stateless?: boolean;
 }
 
 /**

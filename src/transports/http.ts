@@ -18,10 +18,15 @@ function isInitializeRequest(body: any): boolean {
  * HTTP Transport Provider implementation
  * Handles HTTP and SSE communication protocols
  *
- * Each MCP session gets its own dedicated Server/Protocol instance, so
- * multiple clients can hold concurrent sessions against one process.
- * (Previously a single Server instance was reused and the MCP SDK rejected
- * the second `server.connect()` with "Already connected to a transport".)
+ * Two modes:
+ * - Session mode (default): each `initialize` creates a dedicated MCP Server
+ *   instance plus a StreamableHTTPServerTransport keyed by a generated
+ *   session ID. Sessions live in process memory; a restart loses them and
+ *   clients must re-initialize.
+ * - Stateless mode (--stateless / MCP_STATELESS=true): every request is
+ *   handled by a fresh Server + StreamableHTTPServerTransport pair that is
+ *   discarded when the response completes. No session IDs are issued, so
+ *   any replica can serve any request and restarts are invisible.
  */
 export class HttpTransportProvider implements TransportProvider {
   private app: express.Application;
@@ -36,8 +41,13 @@ export class HttpTransportProvider implements TransportProvider {
    * Create HTTP Transport Provider
    * @param host Host address
    * @param port Port number
+   * @param stateless Handle every request with a fresh Server + transport pair
    */
-  constructor(private host: string = "localhost", private port: number = 3000) {
+  constructor(
+    private host: string = "localhost",
+    private port: number = 3000,
+    private stateless: boolean = false
+  ) {
     this.app = express();
     this.app.use(express.json());
 
@@ -55,7 +65,9 @@ export class HttpTransportProvider implements TransportProvider {
     this.createServerFn = createServer;
 
     logger.info(
-      `[Transport] Connecting server using HTTP transport, listening on ${this.host}:${this.port}`
+      `[Transport] Connecting server using HTTP transport (${
+        this.stateless ? "stateless" : "session"
+      } mode), listening on ${this.host}:${this.port}`
     );
 
     // Initialize Express routes
@@ -114,6 +126,28 @@ export class HttpTransportProvider implements TransportProvider {
   }
 
   /**
+   * Tear down a stateless Server + transport pair once its response
+   * stream has finished.
+   */
+  private async closeStatelessPair(
+    server: Server,
+    transport: StreamableHTTPServerTransport
+  ): Promise<void> {
+    try {
+      await transport.close();
+    } catch (err) {
+      logger.error(
+        `[Transport] Failed to close stateless transport: ${err}`
+      );
+    }
+    try {
+      await server.close();
+    } catch (err) {
+      logger.error(`[Transport] Failed to close stateless MCP server: ${err}`);
+    }
+  }
+
+  /**
    * Set up Express routes
    */
   private setupRoutes(): void {
@@ -124,21 +158,41 @@ export class HttpTransportProvider implements TransportProvider {
 
     // Handle GET requests (server-to-client notifications)
     this.app.get("/mcp", async (req: Request, res: Response) => {
+      if (this.stateless) {
+        this.sendStatelessMethodNotAllowed(req, res);
+        return;
+      }
       await this.handleSessionRequest(req, res);
     });
 
     // Handle DELETE requests (session termination)
     this.app.delete("/mcp", async (req: Request, res: Response) => {
+      if (this.stateless) {
+        this.sendStatelessMethodNotAllowed(req, res);
+        return;
+      }
       await this.handleSessionRequest(req, res);
     });
 
     // SSE endpoint (legacy MCP clients)
     this.app.get("/sse", async (req: Request, res: Response) => {
+      if (this.stateless) {
+        res
+          .status(404)
+          .send("Not Found: SSE transport is not available in stateless mode");
+        return;
+      }
       await this.handleSseRequest(req, res);
     });
 
     // SSE message endpoint (legacy MCP clients)
     this.app.post("/messages", async (req: Request, res: Response) => {
+      if (this.stateless) {
+        res
+          .status(404)
+          .send("Not Found: SSE transport is not available in stateless mode");
+        return;
+      }
       await this.handleSseMessageRequest(req, res);
     });
 
@@ -167,19 +221,58 @@ export class HttpTransportProvider implements TransportProvider {
   }
 
   /**
+   * Reject GET/DELETE /mcp in stateless mode: there are no sessions to
+   * stream notifications for or terminate.
+   */
+  private sendStatelessMethodNotAllowed(req: Request, res: Response): void {
+    logger.error(
+      `[Transport] Stateless mode: ${req.method} /mcp is not supported`
+    );
+    res.status(405).json({
+      jsonrpc: "2.0",
+      error: {
+        code: -32000,
+        message: `Method Not Allowed: ${req.method} /mcp requires a session-based server`,
+      },
+      id: null,
+    });
+  }
+
+  /**
    * Handle Streamable HTTP requests
    */
   private async handleStreamableHttpRequest(
     req: Request,
     res: Response
   ): Promise<void> {
-    // Check for existing session ID
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    let transport: StreamableHTTPServerTransport;
-    let server: Server;
+    let transport: StreamableHTTPServerTransport | undefined;
+    let server: Server | undefined;
 
     try {
-      if (sessionId && this.transports.streamable[sessionId]) {
+      if (this.stateless) {
+        // Stateless mode: fresh Server + transport per request, no session
+        // IDs. Drop any stale Mcp-Session-Id header so clients that cached
+        // one from a session-mode deployment still get served.
+        delete req.headers["mcp-session-id"];
+        const reqServer = this.createServerFn!();
+        const reqTransport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+        });
+        server = reqServer;
+        transport = reqTransport;
+
+        // Discard the pair once the response stream is done
+        res.on("close", () => {
+          this.closeStatelessPair(reqServer, reqTransport).catch((err) =>
+            logger.error(
+              `[Transport] Failed to clean up stateless request: ${err}`
+            )
+          );
+        });
+
+        await reqServer.connect(reqTransport);
+      } else if (sessionId && this.transports.streamable[sessionId]) {
         // Reuse existing transport
         logger.debug(`[Transport] Reusing existing session ID: ${sessionId}`);
         transport = this.transports.streamable[sessionId];
@@ -240,6 +333,13 @@ export class HttpTransportProvider implements TransportProvider {
       logger.error(
         `[Transport] Error handling StreamableHTTP request: ${error.message}`
       );
+      if (this.stateless && server && transport) {
+        this.closeStatelessPair(server, transport).catch((err) =>
+          logger.error(
+            `[Transport] Failed to clean up stateless request: ${err}`
+          )
+        );
+      }
       if (!res.headersSent) {
         res.status(500).json({
           jsonrpc: "2.0",
